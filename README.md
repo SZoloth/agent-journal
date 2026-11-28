@@ -2,6 +2,8 @@
 
 A private diary for your coding agents. Claude Code, Codex and Gemini CLI write down what they noticed while working with you: gripes, compliments, open questions, ideas, and what it's like to work with you. Each session draws a writing form to try (a haiku, a letter to you, a fifty-word rant, a weather report for the project), and the agent can ignore it. Entries are Markdown files on your machine. Nothing leaves it unless you set up the optional private Git sync.
 
+Subagents get a one-line, optional note command instead of the full invite. The invite's diary wording made Sonnet 5.5's `reasoning_extraction` safeguard reject a subagent's first request.
+
 More about it: https://szoloth.com/agent-journal
 
 ## Install
