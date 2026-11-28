@@ -142,6 +142,8 @@ def headless():
     """True when an unattended run (claude -p, codex exec, gemini -p) launched this hook."""
     if os.environ.get("AGENT_JOURNAL_HEADLESS") == "1":
         return True
+    if os.environ.get("AGENT_JOURNAL_HEADLESS") == "0":  # probe_safeguards.sh forces the hooks on
+        return False
     if os.environ.get("CLAUDE_CODE_ENTRYPOINT", "").startswith("sdk"):
         return True
     pid = os.getppid()

@@ -108,6 +108,12 @@ class AdapterTest(unittest.TestCase):
             self.assertEqual(self.stop(session="bot"), {})
         self.assertFalse((self.cwd / "data" / "events.jsonl").exists())
 
+    def test_headless_zero_forces_hooks_on_for_safeguard_probes(self):
+        self.env.update(AGENT_JOURNAL_HEADLESS="0", CLAUDE_CODE_ENTRYPOINT="sdk-cli")
+        payload = {"hook_event_name": "SessionStart", "source": "startup", "session_id": "probe", "cwd": str(self.cwd)}
+        reply = json.loads(self.run_script("adapter.py", "hook", "claude", payload=payload).stdout)
+        self.assertIn("journal.py add", reply["hookSpecificOutput"]["additionalContext"])
+
     def test_hook_failure_logs_the_cause_without_the_payload(self):
         (self.cwd / "data").mkdir()
         (self.cwd / "data" / "events.jsonl").mkdir()  # make the event log unwritable
