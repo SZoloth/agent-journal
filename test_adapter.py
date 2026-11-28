@@ -40,6 +40,21 @@ class AdapterTest(unittest.TestCase):
             subprocess.run(shlex.split(line), input=body, text=True, check=True, capture_output=True, env=self.env)
         self.assertEqual({note["body"] for note in self.entries("note")}, set(bodies))
 
+    def test_subagent_start_offers_only_a_plain_note_command(self):
+        # The diary-style invite got Sonnet 5.5 subagents blocked by the reasoning_extraction safeguard.
+        payload = {"hook_event_name": "SubagentStart", "session_id": "thread-1", "agent_id": "agent-7",
+                   "cwd": str(self.cwd)}
+        reply = self.run_script("adapter.py", "hook", "claude", payload=payload)
+        context = json.loads(reply.stdout)["hookSpecificOutput"]["additionalContext"]
+        for phrase in ("diary", "unfiltered", "own voice", "working with", "form, if you want it"):
+            self.assertNotIn(phrase, context)
+        line = next(line for line in context.splitlines() if "journal.py add " in line)
+        self.assertIn("--session thread-1/agent-7", line)
+        self.assertNotIn("--form", line)
+        subprocess.run(shlex.split(line), input="The fixture path is stale.", text=True, check=True,
+                       capture_output=True, env=self.env)
+        self.assertEqual([note["body"] for note in self.entries("note")], ["The fixture path is stale."])
+
     def test_hooks_record_lifecycle_and_offer_scoped_commands(self):
         for client in ("codex", "claude"):
             payload = {
