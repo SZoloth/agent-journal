@@ -7,6 +7,7 @@ from pathlib import Path
 import plistlib
 import subprocess
 import sys
+import xml.parsers.expat
 
 HOME = Path.home()
 HERE = Path(__file__).resolve().parent
@@ -43,6 +44,16 @@ def unload(label):
     subprocess.run([LAUNCHCTL, "bootout", f"{domain()}/{label}"], capture_output=True)
 
 
+def _existing_plist(plist_path):
+    if not plist_path.is_file():
+        return {}
+    try:
+        data = plistlib.loads(plist_path.read_bytes())
+        return data if isinstance(data, dict) else {}
+    except (OSError, plistlib.InvalidFileException, xml.parsers.expat.ExpatError, ValueError):
+        return {}
+
+
 def install():
     LOGS.mkdir(parents=True, exist_ok=True)
     for label in RETIRED:
@@ -50,22 +61,43 @@ def install():
         (AGENTS / f"{label}.plist").unlink(missing_ok=True)
     for label, job in jobs().items():
         plist = AGENTS / f"{label}.plist"
+        prev = _existing_plist(plist)
+        prev_env = prev.get("EnvironmentVariables") if isinstance(prev.get("EnvironmentVariables"), dict) else {}
+        job_copy = dict(job)
+        if label == "com.agent-journal.digest" and "AGENT_JOURNAL_DIGEST_DIR" not in os.environ:
+            prev_args = prev.get("ProgramArguments")
+            if isinstance(prev_args, list) and "--out" in prev_args:
+                idx = prev_args.index("--out")
+                if idx + 1 < len(prev_args) and prev_args[idx + 1]:
+                    prog_args = list(job_copy["ProgramArguments"])
+                    if "--out" in prog_args:
+                        out_idx = prog_args.index("--out")
+                        if out_idx + 1 < len(prog_args):
+                            prog_args[out_idx + 1] = str(prev_args[idx + 1])
+                            job_copy["ProgramArguments"] = prog_args
         env_vars = {
             "PATH": f"{HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
             "GH_PROMPT_DISABLED": "1",
         }
-        summarizer_cmd = (os.environ.get("AGENT_JOURNAL_SUMMARIZER_CMD") or "").strip()
+        if "AGENT_JOURNAL_SUMMARIZER_CMD" in os.environ:
+            summarizer_cmd = (os.environ.get("AGENT_JOURNAL_SUMMARIZER_CMD") or "").strip()
+        else:
+            summarizer_cmd = str(prev_env.get("AGENT_JOURNAL_SUMMARIZER_CMD") or "").strip()
         if label == "com.agent-journal.digest" and summarizer_cmd:
             env_vars["AGENT_JOURNAL_SUMMARIZER_CMD"] = summarizer_cmd
-        job = {
-            "Label": label, **job,
+        merged_job = {
+            "Label": label,
+            **job_copy,
             "EnvironmentVariables": env_vars,
             "StandardOutPath": str(LOGS / f"{label}.log"),
             "StandardErrorPath": str(LOGS / f"{label}.err.log"),
             "Umask": 0o077,
         }
+        for key in ("Nice", "LowPriorityIO", "ProcessType"):
+            if key in prev:
+                merged_job[key] = prev[key]
         unload(label)
-        plist.write_bytes(plistlib.dumps(job))
+        plist.write_bytes(plistlib.dumps(merged_job))
         subprocess.run([LAUNCHCTL, "bootstrap", domain(), str(plist)], check=True)
         print(f"installed {label}")
 
