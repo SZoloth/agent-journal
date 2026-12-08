@@ -6,8 +6,10 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
+import time
 
 import journal
 
@@ -31,31 +33,101 @@ def load(root, since):
     return sorted(week, key=lambda entry: entry["created_at"]), open_questions
 
 
-def summarize(entries, person):
+DEFAULT_CMD = [
+    "claude", "--print", "--model", "sonnet", "--setting-sources", "project", "--no-session-persistence",
+]
+
+
+def _summarizer_commands():
+    override = (os.environ.get("AGENT_JOURNAL_SUMMARIZER_CMD") or "").strip()
+    if not override:
+        return [("Sonnet", DEFAULT_CMD)]
+    try:
+        parts = shlex.split(override)
+    except ValueError:
+        parts = []
+    cmds = [(parts[0], parts)] if parts else []
+    if os.environ.get("AGENT_JOURNAL_SUMMARIZER_FALLBACK_CLAUDE") == "1":
+        cmds.append(("Sonnet", DEFAULT_CMD))
+    return cmds
+
+
+def _close_pipes(proc):
+    for pipe in (proc.stdin, proc.stdout, proc.stderr):
+        if pipe is not None:
+            try:
+                pipe.close()
+            except OSError:
+                pass
+
+
+def _run_with_graceful_timeout(cmd, *, prompt, env, timeout_secs):
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+        cwd="/",
+    )
+    try:
+        stdout, _stderr = proc.communicate(input=prompt, timeout=timeout_secs)
+        return proc.returncode, stdout
+    except subprocess.TimeoutExpired:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+        finally:
+            _close_pipes(proc)
+        return None, ""
+
+
+def _summary_credit():
+    override = (os.environ.get("AGENT_JOURNAL_SUMMARIZER_CMD") or "").strip()
+    if override:
+        return "_Summary generated automatically from the entries below; check the cited ids._"
+    return "_Written by Sonnet from the entries below; check the cited ids._"
+
+
+def summarize(entries, person, *, timeout_secs=450):
     written = [{key: entry[key] for key in ("id", "kind", "client", "project", "goal", "body")}
                for entry in entries if entry["kind"] in journal.WRITTEN_KINDS]
     if not written:
         return None
     prompt = PROMPT.format(person=person) + "\n".join(json.dumps(entry) for entry in written)
-    env = dict(os.environ, AGENT_JOURNAL_HEADLESS="1")
-    try:
-        result = subprocess.run(
-            ["claude", "--print", "--model", "sonnet", "--setting-sources", "project", "--no-session-persistence"],
-            input=prompt, capture_output=True, text=True, timeout=300, env=env, cwd="/",
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    return result.stdout.strip() if result.returncode == 0 and result.stdout.strip() else None
+    env = dict(os.environ, AGENT_JOURNAL_HEADLESS="1", ASK_CALLER="agent-journal-digest")
+    deadline = time.monotonic() + timeout_secs
+    for _label, cmd in _summarizer_commands():
+        remaining = deadline - time.monotonic()
+        if remaining <= 1:
+            break
+        try:
+            returncode, stdout = _run_with_graceful_timeout(
+                cmd, prompt=prompt, env=env, timeout_secs=remaining,
+            )
+        except (OSError, ValueError):
+            continue
+        if returncode == 0 and stdout.strip():
+            return stdout.strip()
+    return None
 
 
-def render(entries, open_questions, summary, start, end):
+def render(entries, open_questions, summary, start, end, summary_note=None):
     lines = [f"# Agent journal, {start:%b %-d} to {end:%b %-d, %Y}", ""]
     written = [entry for entry in entries if entry["kind"] in journal.WRITTEN_KINDS]
     sessions = {(entry.get("session") or "").split("/")[0] for entry in written}
     lines += [f"{len(written)} entries from {len(sessions)} sessions; "
               f"{sum(entry['kind'] == 'milestone' for entry in entries)} pull request milestones.", ""]
     if summary:
-        lines += ["## Summary", "", "_Written by Sonnet from the entries below; check the cited ids._", "", summary, ""]
+        credit = summary_note or _summary_credit()
+        lines += ["## Summary", "", credit, "", summary, ""]
     if open_questions:
         lines += ["## Open questions", ""]
         lines += [f"- `{entry['id'][:8]}` {entry['body'].strip()} ({Path(entry['project']).name})" for entry in open_questions[:15]]

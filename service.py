@@ -50,12 +50,16 @@ def install():
         (AGENTS / f"{label}.plist").unlink(missing_ok=True)
     for label, job in jobs().items():
         plist = AGENTS / f"{label}.plist"
+        env_vars = {
+            "PATH": f"{HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+            "GH_PROMPT_DISABLED": "1",
+        }
+        summarizer_cmd = (os.environ.get("AGENT_JOURNAL_SUMMARIZER_CMD") or "").strip()
+        if label == "com.agent-journal.digest" and summarizer_cmd:
+            env_vars["AGENT_JOURNAL_SUMMARIZER_CMD"] = summarizer_cmd
         job = {
             "Label": label, **job,
-            "EnvironmentVariables": {
-                "PATH": f"{HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
-                "GH_PROMPT_DISABLED": "1",
-            },
+            "EnvironmentVariables": env_vars,
             "StandardOutPath": str(LOGS / f"{label}.log"),
             "StandardErrorPath": str(LOGS / f"{label}.err.log"),
             "Umask": 0o077,
