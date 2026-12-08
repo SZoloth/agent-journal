@@ -6,9 +6,12 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import re
 import shlex
+import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 import journal
@@ -25,12 +28,48 @@ Entries (JSON Lines):
 """
 
 
+SECRET_RE = re.compile(
+    r"\b(?:lin_api_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|"
+    r"github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|"
+    r"hf_[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16})\b|Bearer\s+[A-Za-z0-9._-]{12,}"
+)
+
+
+def _scrub_secrets(text):
+    return SECRET_RE.sub("[REDACTED_SECRET]", text or "")
+
+
+def _parse_iso_utc(raw):
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    s = raw.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 def load(root, since):
     entries = journal.read_entries(root / "entries")
     resolved = {entry["relates_to"] for entry in entries if entry["kind"] == "resolution"}
-    week = [entry for entry in entries if entry["created_at"] >= since and entry["kind"] in (*journal.WRITTEN_KINDS, "milestone")]
+    since_dt = _parse_iso_utc(since) if isinstance(since, str) else since
+    week = []
+    for entry in entries:
+        if entry["kind"] not in (*journal.WRITTEN_KINDS, "milestone"):
+            continue
+        entry_dt = _parse_iso_utc(entry.get("created_at"))
+        if since_dt is not None and entry_dt is not None:
+            if entry_dt >= since_dt:
+                week.append(entry)
+        elif str(entry.get("created_at") or "") >= str(since):
+            week.append(entry)
     open_questions = [entry for entry in entries if entry["kind"] == "question" and entry["id"] not in resolved]
-    return sorted(week, key=lambda entry: entry["created_at"]), open_questions
+    return sorted(week, key=lambda entry: (_parse_iso_utc(entry.get("created_at")) or datetime.min.replace(tzinfo=timezone.utc))), open_questions
 
 
 DEFAULT_CMD = [
@@ -61,6 +100,37 @@ def _close_pipes(proc):
                 pass
 
 
+def _signal_process_group(proc, sig):
+    if os.name == "posix" and isinstance(getattr(proc, "pid", None), int) and proc.pid > 0:
+        try:
+            os.killpg(proc.pid, sig)
+            return
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    if sig == signal.SIGKILL:
+        proc.kill()
+    else:
+        proc.terminate()
+
+
+class DigestTerminated(BaseException):
+    """Raised when digest receives a termination signal while summarizing."""
+
+
+def _terminate_and_reap(proc):
+    _signal_process_group(proc, signal.SIGTERM)
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        _signal_process_group(proc, signal.SIGKILL)
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+    finally:
+        _close_pipes(proc)
+
+
 def _run_with_graceful_timeout(cmd, *, prompt, env, timeout_secs):
     proc = subprocess.Popen(
         cmd,
@@ -70,23 +140,37 @@ def _run_with_graceful_timeout(cmd, *, prompt, env, timeout_secs):
         text=True,
         env=env,
         cwd="/",
+        start_new_session=(os.name == "posix"),
     )
-    try:
-        stdout, _stderr = proc.communicate(input=prompt, timeout=timeout_secs)
-        return proc.returncode, stdout
-    except subprocess.TimeoutExpired:
-        proc.terminate()
+    terminated = {"sig": None}
+    prev_sigterm = None
+    if os.name == "posix":
         try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+            def _forward_sigterm(signum, _frame):
+                terminated["sig"] = signum
+                _signal_process_group(proc, signum)
+                raise DigestTerminated(signum)
+            prev_sigterm = signal.signal(signal.SIGTERM, _forward_sigterm)
+        except ValueError:
+            prev_sigterm = None
+
+    try:
+        stdout, stderr = proc.communicate(input=prompt, timeout=timeout_secs)
+        if terminated["sig"] is not None:
+            raise DigestTerminated(terminated["sig"])
+        return proc.returncode, stdout, stderr or ""
+    except DigestTerminated:
+        _terminate_and_reap(proc)
+        raise
+    except subprocess.TimeoutExpired:
+        _terminate_and_reap(proc)
+        return None, "", f"timed out after {timeout_secs:.1f}s"
+    finally:
+        if prev_sigterm is not None:
             try:
-                proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            except ValueError:
                 pass
-        finally:
-            _close_pipes(proc)
-        return None, ""
 
 
 def _summary_credit():
@@ -97,8 +181,13 @@ def _summary_credit():
 
 
 def summarize(entries, person, *, timeout_secs=450):
-    written = [{key: entry[key] for key in ("id", "kind", "client", "project", "goal", "body")}
-               for entry in entries if entry["kind"] in journal.WRITTEN_KINDS]
+    written = [
+        {
+            **{key: entry[key] for key in ("id", "kind", "client", "project", "goal")},
+            "body": _scrub_secrets(entry.get("body") or ""),
+        }
+        for entry in entries if entry["kind"] in journal.WRITTEN_KINDS
+    ]
     if not written:
         return None
     prompt = PROMPT.format(person=person) + "\n".join(json.dumps(entry) for entry in written)
@@ -107,19 +196,27 @@ def summarize(entries, person, *, timeout_secs=450):
     for _label, cmd in _summarizer_commands():
         remaining = deadline - time.monotonic()
         if remaining <= 1:
+            print(f"agent-journal digest: deadline exhausted before {cmd[0]}", file=sys.stderr)
             break
         try:
-            returncode, stdout = _run_with_graceful_timeout(
+            returncode, stdout, stderr = _run_with_graceful_timeout(
                 cmd, prompt=prompt, env=env, timeout_secs=remaining,
             )
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
+            print(f"agent-journal digest: {cmd[0]} failed to launch: {exc}", file=sys.stderr)
             continue
         if returncode == 0 and stdout.strip():
             return stdout.strip()
+        err_snippet = _scrub_secrets(" ".join((stderr or "").split()))[:200]
+        print(
+            f"agent-journal digest: {cmd[0]} returned rc={returncode}"
+            + (f" ({err_snippet})" if err_snippet else ""),
+            file=sys.stderr,
+        )
     return None
 
 
-def render(entries, open_questions, summary, start, end, summary_note=None):
+def render(entries, open_questions, summary, start, end, summary_note=None, summary_failed=False):
     lines = [f"# Agent journal, {start:%b %-d} to {end:%b %-d, %Y}", ""]
     written = [entry for entry in entries if entry["kind"] in journal.WRITTEN_KINDS]
     sessions = {(entry.get("session") or "").split("/")[0] for entry in written}
@@ -128,19 +225,36 @@ def render(entries, open_questions, summary, start, end, summary_note=None):
     if summary:
         credit = summary_note or _summary_credit()
         lines += ["## Summary", "", credit, "", summary, ""]
+    elif summary_failed and written:
+        lines += ["## Summary", "", "_Summary unavailable for this run (see `com.agent-journal.digest.err.log`)._", ""]
     if open_questions:
         lines += ["## Open questions", ""]
         lines += [f"- `{entry['id'][:8]}` {entry['body'].strip()} ({Path(entry['project']).name})" for entry in open_questions[:15]]
+        if len(open_questions) > 15:
+            lines.append(f"- _(+{len(open_questions) - 15} more open questions)_")
         lines.append("")
     lines += ["## Entries", ""]
     for entry in written:
-        when = entry["created_at"][:16].replace("T", " ")
+        dt_utc = _parse_iso_utc(entry.get("created_at"))
+        when = dt_utc.strftime("%Y-%m-%d %H:%M") if dt_utc is not None else entry["created_at"][:16].replace("T", " ")
         where = Path(entry["project"]).name or entry["project"]
         goal = f", {entry['goal']}" if entry.get("goal") else ""
         goal += f" · form: {entry['form']}" if entry.get("form") else ""
         lines += [f"### {when} UTC · {entry['client']} · {entry['kind']} · {where}{goal} · `{entry['id'][:8]}`", "",
                   entry["body"].strip(), ""]
     return "\n".join(lines)
+
+
+def _atomic_write(path, content):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.replace(tmp_name, path)
+    finally:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
 
 
 def main():
@@ -155,12 +269,15 @@ def main():
     root = Path(args.root).expanduser().resolve()
     entries, open_questions = load(root, start.isoformat().replace("+00:00", "Z"))
     from adapter import person
-    summary = None if args.no_summary else summarize(entries, person())
+    try:
+        summary = None if args.no_summary else summarize(entries, person())
+    except DigestTerminated:
+        return 128 + signal.SIGTERM
+    summary_failed = (not args.no_summary) and (summary is None)
     out = Path(args.out).expanduser()
-    out.mkdir(parents=True, exist_ok=True)
     year, week, _ = start.astimezone().isocalendar()
     path = out / f"{year}-W{week:02d}.md"
-    path.write_text(render(entries, open_questions, summary, start.astimezone(), end.astimezone()), encoding="utf-8")
+    _atomic_write(path, render(entries, open_questions, summary, start.astimezone(), end.astimezone(), summary_failed=summary_failed))
     print(path)
 
 
