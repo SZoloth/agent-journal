@@ -2,6 +2,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -159,6 +160,95 @@ class AdapterTest(unittest.TestCase):
         self.assertEqual(len(json.loads(installed)["hooks"]["Stop"]), 2)
         self.run_script(*args, "--remove")
         self.assertEqual(json.loads(path.read_bytes()), original)
+
+    @staticmethod
+    def have_jq():
+        return os.access("/usr/bin/jq", os.X_OK) or shutil.which("jq") is not None
+
+    def test_post_tool_gate_without_jq_forwards_everything(self):
+        tools = self.cwd / "bin"
+        tools.mkdir()
+        for name in ("cat", "dirname"):  # the only external commands the gate and the fake interpreter use
+            (tools / name).symlink_to(shutil.which(name))
+        env = dict(self.env, PATH=str(tools), AGENT_JOURNAL_JQ="/nonexistent/jq")
+        got = self.run_gate({"tool_name": "Bash", "tool_input": {"command": "ls -la"}}, env=env)
+        self.assertIsNotNone(got)
+        self.assertIn('"command":"ls -la"', got)  # the full payload reached the interpreter
+        self.assertIn("adapter.py hook claude", got)
+
+    def fake_python(self):
+        """A fake interpreter that records its stdin and arguments in a marker file."""
+        marker = self.cwd / "python-started"
+        fake = self.cwd / "fake-python"
+        fake.write_text("#!/bin/sh\n" + f"cat > '{marker}'\n" + "printf '%s' \"$1 $2 $3\" >> " + f"'{marker}'\n")
+        fake.chmod(0o700)
+        return fake
+
+    def run_gate(self, payload, client="claude", env=None):
+        """Run posttool_gate.sh with the fake interpreter; returns what it recorded, or None if it never started."""
+        marker = self.cwd / "python-started"
+        marker.unlink(missing_ok=True)
+        fake = self.fake_python()
+        subprocess.run(["/bin/sh", str(HERE / "posttool_gate.sh"), str(fake), client], env=env or self.env,
+                       input=json.dumps(payload, separators=(",", ":")), text=True, check=True, timeout=10)
+        return marker.read_text() if marker.exists() else None
+
+    def test_post_tool_gate_skips_python_for_non_gh_commands(self):
+        base = {"hook_event_name": "PostToolUse", "tool_name": "Bash", "session_id": "t", "cwd": str(self.cwd),
+                "tool_response": {"stdout": ""}}
+        if self.have_jq():  # the fast path needs jq; without it every payload goes to the adapter (tested below)
+            for command in ("ls -la", "git status", "echo 'gh pr create'", "cd x && gh pr create", "python3 -c 'gh'"):
+                self.assertIsNone(self.run_gate({**base, "tool_input": {"command": command}}), command)
+        # Anything the gate can't decide goes to the adapter: escaped text, decoys, odd shapes, broken JSON.
+        marker = self.cwd / "python-started"
+        self.fake_python()
+        tricky = (
+            json.dumps({**base, "tool_input": {"command": "gh pr create --fill"}}, ensure_ascii=True)
+            .replace('"gh pr', '"\\u0067h pr'),
+            json.dumps({**base, "other": {"command": "ls"}, "tool_input": {"command": "gh pr create"}})
+            .replace('"command": "gh', '"command":\t"gh'),
+            json.dumps({**base, "tool_input": {"command": ["gh", "pr", "create"]}}),
+            "not json at all",
+        )
+        for text in tricky:
+            marker.unlink(missing_ok=True)
+            subprocess.run(["/bin/sh", str(HERE / "posttool_gate.sh"), str(self.cwd / "fake-python"), "claude"],
+                           input=text, text=True, check=True, timeout=10)
+            self.assertTrue(marker.exists(), text)
+        started = self.run_gate({**base, "tool_input": {"command": "gh pr create --fill"}})
+        self.assertIsNotNone(started)
+        self.assertIn('"gh pr create --fill"', started)  # the payload reaches the adapter unchanged
+        self.assertIn("adapter.py hook claude", started)
+        marker = self.cwd / "python-started"
+        spaced = json.dumps({**base, "tool_input": {"command": "gh pr merge 1"}})  # Python-style ", " spacing
+        tabbed = spaced.replace('"command": "gh', '"command":\t"gh')  # unusual encoding: must not be dropped
+        for payload_text in (spaced, tabbed):
+            marker.unlink(missing_ok=True)
+            subprocess.run(["/bin/sh", str(HERE / "posttool_gate.sh"), str(self.cwd / "fake-python"), "codex"],
+                           input=payload_text, text=True, check=True, timeout=10)
+            got = marker.read_text()
+            self.assertIn("gh pr merge 1", got)
+            self.assertIn("adapter.py hook codex", got)
+
+    def test_installer_gates_tool_hook_and_replaces_legacy_group(self):
+        path = self.cwd / "settings.json"
+        legacy_cmd = shlex.join(["/some/other/python3", str(HERE / "adapter.py"), "hook", "claude"])
+        legacy = {"hooks": [{"type": "command", "command": legacy_cmd, "timeout": 12}], "matcher": "Bash"}
+        path.write_text(json.dumps({"hooks": {"PostToolUse": [legacy]}}))
+        self.run_script("setup_hooks.py", "claude", "--settings", str(path))
+        groups = json.loads(path.read_text())["hooks"]["PostToolUse"]
+        self.assertEqual(len(groups), 1)
+        self.assertIn("posttool_gate.sh", groups[0]["hooks"][0]["command"])
+        self.run_script("setup_hooks.py", "claude", "--settings", str(path), "--remove")
+        self.assertNotIn("PostToolUse", json.loads(path.read_text()).get("hooks", {}))
+        # A customized hook (wrapper, other timeout, extra fields) is never treated as ours.
+        custom = {"hooks": [{"type": "command", "command": shlex.join(["/usr/local/bin/wrap", str(HERE / "adapter.py"),
+                  "hook", "claude"]), "timeout": 60, "statusMessage": "x"}], "matcher": "Bash"}
+        path.write_text(json.dumps({"hooks": {"PostToolUse": [custom]}}))
+        self.run_script("setup_hooks.py", "claude", "--settings", str(path))
+        self.assertIn(custom, json.loads(path.read_text())["hooks"]["PostToolUse"])
+        self.run_script("setup_hooks.py", "claude", "--settings", str(path), "--remove")
+        self.assertEqual(json.loads(path.read_text())["hooks"]["PostToolUse"], [custom])
 
     def test_pr_records_verified_state_and_never_records_failed_lookup(self):
         url = "https://github.com/acme/example/pull/42"

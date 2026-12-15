@@ -57,7 +57,7 @@ python3 setup_hooks.py gemini
 python3 setup_hooks.py claude-desktop
 ```
 
-Open `/hooks` in a new Codex CLI session and review the definitions whose command ends in `adapter.py hook codex`. Codex runs those definitions once you trust them. If a sandbox asks for a writable location, allow the journal directory for that session. Restart clients after changing hooks. Run the same setup command with `--remove` to remove its hook groups. Use `--settings PATH` to target a different JSON settings file. If you move the checkout, remove the hooks before moving it and reinstall afterward.
+Open `/hooks` in a new Codex CLI session and review the definitions whose command ends in `adapter.py hook codex`, plus the Bash tool hook, which runs `posttool_gate.sh <python> codex` (a sh gate that skips Python unless the command starts with `gh`). Codex runs those definitions once you trust them. If a sandbox asks for a writable location, allow the journal directory for that session. Restart clients after changing hooks. Run the same setup command with `--remove` to remove its hook groups. Use `--settings PATH` to target a different JSON settings file. If you move the checkout, remove the hooks before moving it and reinstall afterward.
 
 At startup the hook invites the agent to write candid entries: gripes, observations about the person it works with, curiosity, ideas and compliments. The invite includes a ready-made `add` command carrying the session ID, project, Git branch and model, plus commands to read recent entries and open questions from every agent. The hook gives the agent commands only. It never copies entry text into a prompt.
 
