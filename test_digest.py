@@ -1,8 +1,12 @@
+import base64
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from io import StringIO
+import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import signal
 import subprocess
 import sys
@@ -13,6 +17,50 @@ from unittest import mock
 
 import digest
 import service
+
+
+REAL_POPEN = subprocess.Popen
+# digest._scrub_secrets as it was before privacy-scrub replaced it.
+OLD_SECRET_RE = re.compile(
+    r"\b(?:lin_api_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|"
+    r"github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|"
+    r"hf_[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16})\b|Bearer\s+[A-Za-z0-9._-]{12,}"
+)
+CASES = Path.home() / "Projects/primitives/bench/privacy-scrub/cases.jsonl"
+
+
+# Stands in for privacy-scrub so these tests run where it is not installed. Like the real
+# binary, an unterminated PEM header swallows the rest of the input.
+FAKE_SCRUB = f"""#!{sys.executable}
+import re, sys
+text = re.sub(r"-----BEGIN[\\s\\S]*|" + {OLD_SECRET_RE.pattern!r}, "[REDACTED_SECRET]", sys.stdin.buffer.read().decode())
+sys.stdout.buffer.write(text.encode())
+"""
+
+
+def setUpModule():
+    tmp = TemporaryDirectory()
+    unittest.addModuleCleanup(tmp.cleanup)
+    fake = Path(tmp.name) / "privacy-scrub"
+    fake.write_text(FAKE_SCRUB, encoding="utf-8")
+    fake.chmod(0o755)
+    patcher = mock.patch.dict(os.environ, {"PRIVACY_SCRUB_BIN": str(fake)})
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
+
+
+@contextmanager
+def mock_summarizer(**kwargs):
+    """Mock the summarizer's Popen while privacy-scrub still runs for real."""
+    summarizer = mock.Mock(**kwargs)
+
+    def popen(cmd, *args, **kw):
+        if "--profile" in cmd:
+            return REAL_POPEN(cmd, *args, **kw)
+        return summarizer(cmd, *args, **kw)
+
+    with mock.patch("digest.subprocess.Popen", popen):
+        yield summarizer
 
 
 class DigestTest(unittest.TestCase):
@@ -36,7 +84,7 @@ class DigestTest(unittest.TestCase):
             "AGENT_JOURNAL_SUMMARIZER_FALLBACK_CLAUDE": "",
         }
         with mock.patch.dict(os.environ, env_patch, clear=False):
-            with mock.patch("digest.subprocess.Popen") as popen_mock:
+            with mock_summarizer() as popen_mock:
                 proc = mock.Mock(returncode=0, pid=12345)
                 proc.communicate.return_value = ("### About working with Sam\n- Concise.", "")
                 popen_mock.return_value = proc
@@ -59,7 +107,7 @@ class DigestTest(unittest.TestCase):
             "AGENT_JOURNAL_SUMMARIZER_FALLBACK_CLAUDE": "",
         }
         with mock.patch.dict(os.environ, env_patch, clear=False):
-            with mock.patch("digest.subprocess.Popen") as popen_mock:
+            with mock_summarizer() as popen_mock:
                 popen_mock.side_effect = FileNotFoundError("no such binary")
                 err = StringIO()
                 with mock.patch("sys.stderr", err):
@@ -78,7 +126,7 @@ class DigestTest(unittest.TestCase):
             },
             clear=False,
         ):
-            with mock.patch("digest.subprocess.Popen") as popen_mock:
+            with mock_summarizer() as popen_mock:
                 fallback_proc = mock.Mock(returncode=0, pid=12346)
                 fallback_proc.communicate.return_value = ("### Complaints and friction\nNothing this week.", "")
                 popen_mock.side_effect = [FileNotFoundError("no such binary"), fallback_proc]
@@ -100,7 +148,7 @@ class DigestTest(unittest.TestCase):
             "AGENT_JOURNAL_SUMMARIZER_FALLBACK_CLAUDE": "",
         }
         with mock.patch.dict(os.environ, env_patch, clear=False):
-            with mock.patch("digest.subprocess.Popen", return_value=proc):
+            with mock_summarizer(return_value=proc):
                 err = StringIO()
                 with mock.patch("sys.stderr", err):
                     out = digest.summarize(self.sample_entries, "Sam", timeout_secs=10)
@@ -136,7 +184,7 @@ class DigestTest(unittest.TestCase):
             "AGENT_JOURNAL_SUMMARIZER_FALLBACK_CLAUDE": "",
         }
         with mock.patch.dict(os.environ, env_patch, clear=False):
-            with mock.patch("digest.subprocess.Popen", return_value=proc):
+            with mock_summarizer(return_value=proc):
                 err = StringIO()
                 with mock.patch("sys.stderr", err):
                     out = digest.summarize(self.sample_entries, "Sam")
@@ -144,6 +192,49 @@ class DigestTest(unittest.TestCase):
         self.assertIsNone(out)
         self.assertNotIn("supersecretbearer12345", err.getvalue())
         self.assertIn("[REDACTED_SECRET]", err.getvalue())
+
+    def test_scrub_failure_withholds_text_from_summarizer_and_stderr(self):
+        for binary in ("/nonexistent", "/usr/bin/false"):
+            with mock.patch.dict(os.environ, {"PRIVACY_SCRUB_BIN": binary}):
+                with mock_summarizer() as popen_mock:
+                    err = StringIO()
+                    with mock.patch("sys.stderr", err):
+                        out = digest.summarize(self.sample_entries, "Sam")
+            self.assertIsNone(out)
+            popen_mock.assert_not_called()
+            self.assertIn("summary withheld", err.getvalue())
+            self.assertNotIn("sk-secret1234567890", err.getvalue())
+
+    def test_scrub_failure_withholds_summarizer_stderr(self):
+        proc = mock.Mock(returncode=2, pid=-1)
+
+        def fail(**_kwargs):
+            os.environ["PRIVACY_SCRUB_BIN"] = "/nonexistent"
+            return "", "fatal: Bearer supersecretbearer12345 failed"
+
+        proc.communicate.side_effect = fail
+        env_patch = {"AGENT_JOURNAL_SUMMARIZER_CMD": "/usr/local/bin/ask fast"}
+        with mock.patch.dict(os.environ, env_patch), mock_summarizer(return_value=proc):
+            err = StringIO()
+            with mock.patch("sys.stderr", err):
+                self.assertIsNone(digest.summarize(self.sample_entries, "Sam"))
+        self.assertIn("stderr withheld", err.getvalue())
+        self.assertNotIn("supersecretbearer12345", err.getvalue())
+
+    def test_one_scrub_call_covers_every_entry(self):
+        proc = mock.Mock(returncode=0, pid=12345)
+        proc.communicate.return_value = ("ok", "")
+        with mock.patch("digest.subprocess.run", wraps=subprocess.run) as run_spy:
+            with mock_summarizer(return_value=proc):
+                digest.summarize(self.sample_entries * 5, "Sam")
+        self.assertEqual(run_spy.call_count, 1)
+        self.assertNotIn("sk-secret1234567890", proc.communicate.call_args[1]["input"])
+
+    def test_match_across_a_separator_falls_back_to_one_call_per_string(self):
+        texts = ["see -----BEGIN PRIVATE KEY-----\nMIIfake", "second entry", ""]
+        out = digest._scrub_all(texts)
+        self.assertEqual(out[1:], ["second entry", ""])
+        self.assertNotIn("MIIfake", out[0])
 
     def test_sigterm_to_digest_terminates_isolated_child_group(self):
         import journal
@@ -275,13 +366,14 @@ class DigestTest(unittest.TestCase):
             custom_out = str(root / "Vault" / "Digests")
             env_clear = {
                 k: v for k, v in os.environ.items()
-                if k not in ("AGENT_JOURNAL_SUMMARIZER_CMD", "AGENT_JOURNAL_DIGEST_DIR")
+                if k not in ("AGENT_JOURNAL_SUMMARIZER_CMD", "AGENT_JOURNAL_DIGEST_DIR", "PRIVACY_SCRUB_BIN")
             }
             plist_path = agents_dir / "com.agent-journal.digest.plist"
             plist_path.write_bytes(plistlib.dumps({
                 "Label": "com.agent-journal.digest",
                 "ProgramArguments": ["python3", "digest.py", "--out", custom_out],
-                "EnvironmentVariables": {"AGENT_JOURNAL_SUMMARIZER_CMD": override},
+                "EnvironmentVariables": {"AGENT_JOURNAL_SUMMARIZER_CMD": override,
+                                         "PRIVACY_SCRUB_BIN": "/opt/privacy-scrub"},
                 "Nice": 10,
                 "LowPriorityIO": True,
                 "ProcessType": "Background",
@@ -296,6 +388,7 @@ class DigestTest(unittest.TestCase):
 
             plist_data = plistlib.loads(plist_path.read_bytes())
             self.assertEqual(plist_data["EnvironmentVariables"]["AGENT_JOURNAL_SUMMARIZER_CMD"], override)
+            self.assertEqual(plist_data["EnvironmentVariables"]["PRIVACY_SCRUB_BIN"], "/opt/privacy-scrub")
             self.assertIn(custom_out, plist_data["ProgramArguments"])
             self.assertEqual(plist_data["Nice"], 10)
             self.assertTrue(plist_data["LowPriorityIO"])
@@ -321,6 +414,48 @@ class DigestTest(unittest.TestCase):
                 service.install()
             rebuilt = plistlib.loads(plist_path.read_bytes())
             self.assertEqual(rebuilt["Label"], "com.agent-journal.digest")
+
+
+INSTALLED = Path.home() / ".local/bin/privacy-scrub"
+
+
+@unittest.skipUnless(INSTALLED.exists(), "privacy-scrub is not installed")
+class RealPrivacyScrubTest(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.dict(os.environ, {"PRIVACY_SCRUB_BIN": str(INSTALLED)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_body_goal_and_project_are_cleaned_before_the_summarizer(self):
+        entry = {
+            "id": "abc", "kind": "note", "client": "claude", "goal": "mail jo@example.com",
+            "project": "/Users/someone/proj", "body": "sk-secret1234567890",
+        }
+        proc = mock.Mock(returncode=0, pid=12345)
+        proc.communicate.return_value = ("ok", "")
+        with mock_summarizer(return_value=proc):
+            digest.summarize([entry], "Sam")
+        sent = proc.communicate.call_args[1]["input"]
+        for leaked in ("jo@example.com", "/Users/someone", "sk-secret1234567890"):
+            self.assertNotIn(leaked, sent)
+
+    def test_unterminated_pem_does_not_swallow_later_entries(self):
+        out = digest._scrub_all(["see -----BEGIN PRIVATE KEY-----\nMIIfake", "second entry"])
+        self.assertEqual(out[1], "second entry")
+        self.assertNotIn("MIIfake", out[0])
+
+    @unittest.skipUnless(CASES.exists(), "privacy-scrub golden cases not on this machine")
+    def test_default_profile_redacts_everything_the_old_regex_did(self):
+        rows = [json.loads(line) for line in CASES.read_text(encoding="utf-8").splitlines()]
+        inputs = [
+            row["input"] if "input" in row else base64.b64decode(row["input_b64"]).decode("utf-8", "replace")
+            for row in rows if row["profile"] == "journal"
+        ]
+        self.assertTrue(inputs)
+        for text, batched in zip(inputs, digest._scrub_all(inputs)):
+            self.assertEqual(batched, digest._scrub_secrets(text))
+            for match in OLD_SECRET_RE.finditer(text):
+                self.assertNotIn(match.group(0), batched)
 
 
 if __name__ == "__main__":
