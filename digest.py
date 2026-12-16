@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
-import re
+import secrets
 import shlex
 import signal
 import subprocess
@@ -28,15 +28,36 @@ Entries (JSON Lines):
 """
 
 
-SECRET_RE = re.compile(
-    r"\b(?:lin_api_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|"
-    r"github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|"
-    r"hf_[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16})\b|Bearer\s+[A-Za-z0-9._-]{12,}"
-)
+class ScrubError(RuntimeError):
+    """privacy-scrub did not return clean text, so the input must not be used."""
 
 
 def _scrub_secrets(text):
-    return SECRET_RE.sub("[REDACTED_SECRET]", text or "")
+    if not text:
+        return ""
+    binary = os.environ.get("PRIVACY_SCRUB_BIN") or str(Path.home() / ".local/bin/privacy-scrub")
+    try:
+        done = subprocess.run(
+            [binary, "--profile", "default", "--no-names"],
+            input=text.encode("utf-8", "replace"), capture_output=True, timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ScrubError(f"privacy-scrub did not run ({type(exc).__name__}: {binary})") from None
+    if done.returncode != 0:
+        raise ScrubError(f"privacy-scrub exited {done.returncode}: {binary}")
+    return done.stdout.decode("utf-8", "replace")
+
+
+def _scrub_all(texts):
+    """Scrub many strings with one privacy-scrub process."""
+    # Letters that spell no rule's keyword, and long enough that a label in one string
+    # cannot reach digits in the next.
+    separator = "\n\x00" + "".join(secrets.choice("qjxz") for _ in range(128)) + "\x00\n"
+    parts = _scrub_secrets(separator.join(texts)).split(separator)
+    if len(parts) != len(texts):
+        # A match ran across a separator (an unterminated PEM block does). Scrub one by one.
+        parts = [_scrub_secrets(text) for text in texts]
+    return parts
 
 
 def _parse_iso_utc(raw):
@@ -181,15 +202,19 @@ def _summary_credit():
 
 
 def summarize(entries, person, *, timeout_secs=450):
-    written = [
-        {
-            **{key: entry[key] for key in ("id", "kind", "client", "project", "goal")},
-            "body": _scrub_secrets(entry.get("body") or ""),
-        }
-        for entry in entries if entry["kind"] in journal.WRITTEN_KINDS
-    ]
+    written = [entry for entry in entries if entry["kind"] in journal.WRITTEN_KINDS]
     if not written:
         return None
+    free_text = ("body", "goal", "project")
+    try:
+        clean = iter(_scrub_all([entry.get(key) or "" for entry in written for key in free_text]))
+    except ScrubError as exc:
+        print(f"agent-journal digest: summary withheld, {exc}", file=sys.stderr)
+        return None
+    written = [
+        {"id": entry["id"], "kind": entry["kind"], "client": entry["client"], **{key: next(clean) for key in free_text}}
+        for entry in written
+    ]
     prompt = PROMPT.format(person=person) + "\n".join(json.dumps(entry) for entry in written)
     env = dict(os.environ, AGENT_JOURNAL_HEADLESS="1", ASK_CALLER="agent-journal-digest")
     deadline = time.monotonic() + timeout_secs
@@ -207,7 +232,10 @@ def summarize(entries, person, *, timeout_secs=450):
             continue
         if returncode == 0 and stdout.strip():
             return stdout.strip()
-        err_snippet = _scrub_secrets(" ".join((stderr or "").split()))[:200]
+        try:
+            err_snippet = _scrub_secrets(" ".join((stderr or "").split()))[:200]
+        except ScrubError:
+            err_snippet = "stderr withheld, privacy-scrub failed"
         print(
             f"agent-journal digest: {cmd[0]} returned rc={returncode}"
             + (f" ({err_snippet})" if err_snippet else ""),

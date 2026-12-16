@@ -85,6 +85,9 @@ def install():
             summarizer_cmd = str(prev_env.get("AGENT_JOURNAL_SUMMARIZER_CMD") or "").strip()
         if label == "com.agent-journal.digest" and summarizer_cmd:
             env_vars["AGENT_JOURNAL_SUMMARIZER_CMD"] = summarizer_cmd
+        scrub_bin = str(os.environ.get("PRIVACY_SCRUB_BIN", prev_env.get("PRIVACY_SCRUB_BIN")) or "").strip()
+        if label == "com.agent-journal.digest" and scrub_bin:
+            env_vars["PRIVACY_SCRUB_BIN"] = scrub_bin
         merged_job = {
             "Label": label,
             **job_copy,
