@@ -6,7 +6,6 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
-import secrets
 import shlex
 import signal
 import subprocess
@@ -33,31 +32,39 @@ class ScrubError(RuntimeError):
 
 
 def _scrub_secrets(text):
-    if not text:
-        return ""
+    return _scrub_all([text])[0] if text else ""
+
+
+def _scrub_all(texts):
+    """Scrub each string as if alone, with one privacy-scrub --jsonl process."""
+    if not texts:
+        return []
     binary = os.environ.get("PRIVACY_SCRUB_BIN") or str(Path.home() / ".local/bin/privacy-scrub")
+    # --jsonl refuses lone surrogates, so they become U+FFFD first.
+    lines = "".join(
+        json.dumps(t.encode("utf-16", "surrogatepass").decode("utf-16", "replace"), ensure_ascii=False) + "\n" for t in texts
+    )
     try:
         done = subprocess.run(
-            [binary, "--profile", "default", "--no-names"],
-            input=text.encode("utf-8", "replace"), capture_output=True, timeout=30,
+            [binary, "--profile", "default", "--no-names", "--jsonl"],
+            input=lines.encode("utf-8"), capture_output=True, timeout=30,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise ScrubError(f"privacy-scrub did not run ({type(exc).__name__}: {binary})") from None
     if done.returncode != 0:
         raise ScrubError(f"privacy-scrub exited {done.returncode}: {binary}")
-    return done.stdout.decode("utf-8", "replace")
-
-
-def _scrub_all(texts):
-    """Scrub many strings with one privacy-scrub process."""
-    # Letters that spell no rule's keyword, and long enough that a label in one string
-    # cannot reach digits in the next.
-    separator = "\n\x00" + "".join(secrets.choice("qjxz") for _ in range(128)) + "\x00\n"
-    parts = _scrub_secrets(separator.join(texts)).split(separator)
-    if len(parts) != len(texts):
-        # A match ran across a separator (an unterminated PEM block does). Scrub one by one.
-        parts = [_scrub_secrets(text) for text in texts]
-    return parts
+    try:
+        answers = [json.loads(line) for line in done.stdout.splitlines()]
+    except ValueError:
+        raise ScrubError(f"privacy-scrub answered unreadable JSON: {binary}") from None
+    if len(answers) != len(texts):
+        raise ScrubError(f"privacy-scrub answered {len(answers)} of {len(texts)} strings: {binary}")
+    for answer in answers:
+        if not (isinstance(answer, dict) and isinstance(answer.get("text"), str) and isinstance(answer.get("changed"), bool)):
+            raise ScrubError(f"privacy-scrub answered a record without text and changed: {binary}")
+        if answer.get("refused") or answer.get("blocked"):
+            raise ScrubError(f"privacy-scrub refused a string: {binary}")
+    return [answer["text"] for answer in answers]
 
 
 def _parse_iso_utc(raw):
