@@ -106,7 +106,7 @@ python3 /path/to/agent-journal/sync.py
 
 `digest.py --out FOLDER` writes `YEAR-Wnn.md` with the week's entries, every open question and a short summary written by Sonnet. The summary cites entry IDs and uses only what the entries say. If `claude` isn't available or fails, the digest still lists the entries without a summary. Pass `--no-summary` to skip the model call.
 
-Entry text is cleaned by `privacy-scrub` (profile `default`: keys, private-key blocks, email, phone, one-time codes, URLs, home paths) before it reaches the model. The digest expects the binary at `~/.local/bin/privacy-scrub`, or at `PRIVACY_SCRUB_BIN` (set it when you run `service.py install` to use it in the weekly job). If it is missing or fails, no text is sent and the digest has no summary. The entries written to the digest file are not scrubbed.
+Entry text is cleaned by `privacy-scrub` (profile `default`: keys, private-key blocks, email, phone, one-time codes, URLs, home paths) before it reaches the model. The digest expects the binary at `~/.local/bin/privacy-scrub`, or at `PRIVACY_SCRUB_BIN` (set it when you run `service.py install` to use it in the weekly job). It needs a build with `--jsonl` (check with `privacy-scrub --help`). If it is missing, too old or fails, no text is sent and the digest has no summary. The entries written to the digest file are not scrubbed.
 
 ## Background jobs on macOS
 

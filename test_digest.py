@@ -29,12 +29,14 @@ OLD_SECRET_RE = re.compile(
 CASES = Path.home() / "Projects/primitives/bench/privacy-scrub/cases.jsonl"
 
 
-# Stands in for privacy-scrub so these tests run where it is not installed. Like the real
-# binary, an unterminated PEM header swallows the rest of the input.
+# Stands in for privacy-scrub --jsonl so these tests run where it is not installed. Like the
+# real binary, an unterminated PEM header swallows the rest of its own record.
 FAKE_SCRUB = f"""#!{sys.executable}
-import re, sys
-text = re.sub(r"-----BEGIN[\\s\\S]*|" + {OLD_SECRET_RE.pattern!r}, "[REDACTED_SECRET]", sys.stdin.buffer.read().decode())
-sys.stdout.buffer.write(text.encode())
+import json, re, sys
+for line in sys.stdin.buffer:
+    text = json.loads(line)
+    out = re.sub(r"-----BEGIN[\\s\\S]*|" + {OLD_SECRET_RE.pattern!r}, "[REDACTED_SECRET]", text)
+    print(json.dumps({{"text": out, "changed": out != text}}), flush=True)
 """
 
 
@@ -230,11 +232,34 @@ class DigestTest(unittest.TestCase):
         self.assertEqual(run_spy.call_count, 1)
         self.assertNotIn("sk-secret1234567890", proc.communicate.call_args[1]["input"])
 
-    def test_match_across_a_separator_falls_back_to_one_call_per_string(self):
+    def test_an_unterminated_pem_block_stays_inside_its_own_string(self):
         texts = ["see -----BEGIN PRIVATE KEY-----\nMIIfake", "second entry", ""]
-        out = digest._scrub_all(texts)
+        with mock.patch("digest.subprocess.run", wraps=subprocess.run) as run_spy:
+            out = digest._scrub_all(texts)
+        self.assertEqual(run_spy.call_count, 1)
         self.assertEqual(out[1:], ["second entry", ""])
         self.assertNotIn("MIIfake", out[0])
+
+    def test_text_with_lone_surrogates_is_still_scrubbed(self):
+        text = (b"bad \xff byte sk-secret1234567890").decode("utf-8", "surrogateescape")
+        self.assertEqual(digest._scrub_all([text]), ["bad \ufffd byte [REDACTED_SECRET]"])
+
+    def test_a_refused_or_malformed_answer_withholds_everything(self):
+        answers = (
+            '{"text":"","changed":true,"refused":true}',
+            '{"text":"","changed":true,"blocked":true}',
+            "null",
+            '{"text":"x"}',
+            "not json",
+        )
+        for answer in answers:
+            with self.subTest(answer=answer), TemporaryDirectory() as tmp:
+                fake = Path(tmp) / "privacy-scrub"
+                fake.write_text(f"#!/bin/sh\nwhile read -r line; do echo '{answer}'; done\n", encoding="utf-8")
+                fake.chmod(0o700)
+                with mock.patch.dict(os.environ, {"PRIVACY_SCRUB_BIN": str(fake)}):
+                    with self.assertRaises(digest.ScrubError):
+                        digest._scrub_all(["sk-secret1234567890", "two"])
 
     def test_sigterm_to_digest_terminates_isolated_child_group(self):
         import journal
@@ -419,7 +444,15 @@ class DigestTest(unittest.TestCase):
 INSTALLED = Path.home() / ".local/bin/privacy-scrub"
 
 
-@unittest.skipUnless(INSTALLED.exists(), "privacy-scrub is not installed")
+def _installed_supports_jsonl():
+    try:
+        done = subprocess.run([str(INSTALLED), "--help"], capture_output=True, timeout=10)
+    except OSError:
+        return False
+    return b"--jsonl" in done.stdout + done.stderr
+
+
+@unittest.skipUnless(_installed_supports_jsonl(), "privacy-scrub with --jsonl is not installed")
 class RealPrivacyScrubTest(unittest.TestCase):
     def setUp(self):
         patcher = mock.patch.dict(os.environ, {"PRIVACY_SCRUB_BIN": str(INSTALLED)})
@@ -453,7 +486,11 @@ class RealPrivacyScrubTest(unittest.TestCase):
         ]
         self.assertTrue(inputs)
         for text, batched in zip(inputs, digest._scrub_all(inputs)):
-            self.assertEqual(batched, digest._scrub_secrets(text))
+            alone = subprocess.run(
+                [str(INSTALLED), "--profile", "default", "--no-names"],
+                input=text.encode("utf-8", "replace"), capture_output=True, check=True, timeout=30,
+            ).stdout.decode("utf-8", "replace")
+            self.assertEqual(batched, alone)
             for match in OLD_SECRET_RE.finditer(text):
                 self.assertNotIn(match.group(0), batched)
 
