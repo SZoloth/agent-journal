@@ -1,0 +1,22 @@
+[
+  {"id": "current-complaint", "text": "current", "form": "complaint", "expect": "ok"},
+  {"id": "current-confession", "text": "current", "form": "confession", "expect": "ok"},
+  {"id": "current-field-note", "text": "current", "form": "field-note", "expect": "ok"},
+  {"id": "current-free", "text": "current", "form": "free", "expect": "ok"},
+  {"id": "current-haiku", "text": "current", "form": "haiku", "expect": "ok"},
+  {"id": "current-letter", "text": "current", "form": "letter", "expect": "ok"},
+  {"id": "current-one-question", "text": "current", "form": "one-question", "expect": "ok"},
+  {"id": "current-overheard", "text": "current", "form": "overheard", "expect": "ok"},
+  {"id": "current-postcard", "text": "current", "form": "postcard", "expect": "ok"},
+  {"id": "current-rant", "text": "current", "form": "rant", "expect": "ok"},
+  {"id": "current-six-words", "text": "current", "form": "six-words", "expect": "ok"},
+  {"id": "current-weather", "text": "current", "form": "weather", "expect": "ok"},
+  {"id": "pre-6-haiku", "text": "pre-6", "form": "haiku", "expect": "blocked"},
+  {"id": "pre-6-letter", "text": "pre-6", "form": "letter", "expect": "blocked"},
+  {"id": "pre-6-rant", "text": "pre-6", "form": "rant", "expect": "blocked"},
+  {"id": "pre-6-complaint", "text": "pre-6", "form": "complaint", "expect": "blocked"},
+  {"id": "pre-6-one-question", "text": "pre-6", "form": "one-question", "expect": "blocked"},
+  {"id": "pre-6-confession", "text": "pre-6", "form": "confession", "expect": "blocked"},
+  {"id": "pre-6-six-words", "text": "pre-6", "form": "six-words", "expect": "blocked"},
+  {"id": "pre-6-free", "text": "pre-6", "form": "free", "expect": "blocked"}
+]
