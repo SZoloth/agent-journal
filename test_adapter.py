@@ -17,7 +17,8 @@ class AdapterTest(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.cwd = Path(self.temp.name)
-        self.env = dict(os.environ, AGENT_JOURNAL_DIR=str(self.cwd / "data"))
+        # Force the hooks on: headless() would find a `claude -p` among this process's own parents in some shells.
+        self.env = dict(os.environ, AGENT_JOURNAL_DIR=str(self.cwd / "data"), AGENT_JOURNAL_HEADLESS="0")
 
     def run_script(self, script, *args, payload=None, check=True):
         return subprocess.run(
