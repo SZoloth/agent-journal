@@ -80,26 +80,10 @@ class AdapterTest(unittest.TestCase):
         payload = {"hook_event_name": "Stop", "session_id": session, "cwd": str(self.cwd), **extra}
         return json.loads(self.run_script("adapter.py", "hook", client, payload=payload).stdout)
 
-    def test_stop_asks_once_for_an_entry_after_enough_turns(self):
-        self.assertEqual(self.stop(), {})
-        self.assertEqual(self.stop(), {})
-        reply = self.stop()
-        self.assertEqual(reply["decision"], "block")
-        line = next(line for line in reply["reason"].splitlines() if "journal.py add " in line)
-        self.assertIn("--session thread-1", line)
-        self.assertEqual(self.stop(), {})
-        self.assertEqual(self.stop(stop_hook_active=True), {})
-
-    def test_stop_stays_quiet_when_the_session_already_wrote(self):
-        subprocess.run([sys.executable, str(HERE / "journal.py"), "add", "--client", "claude",
-                        "--session", "thread-2", "--project", str(self.cwd)],
-                       input="A gripe", text=True, env=self.env, check=True, capture_output=True)
-        for _ in range(4):
-            self.assertEqual(self.stop(session="thread-2"), {})
-
-    def test_gemini_stop_never_blocks(self):
-        for _ in range(4):
-            self.assertEqual(self.stop(client="gemini", session="thread-3"), {})
+    def test_stop_never_holds_the_turn_open(self):
+        for client in ("claude", "codex", "gemini"):
+            for _ in range(4):
+                self.assertEqual(self.stop(client=client), {})
 
     def test_headless_runs_record_nothing(self):
         self.env["AGENT_JOURNAL_HEADLESS"] = "1"

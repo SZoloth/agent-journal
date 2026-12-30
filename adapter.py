@@ -18,10 +18,7 @@ CLIENTS = ("codex", "claude", "gemini")
 START_EVENTS = ("SessionStart", "SubagentStart")
 EVENTS = (*START_EVENTS, "Stop", "SessionEnd", "SubagentStop")
 TOOL_EVENT = {"codex": "PostToolUse", "claude": "PostToolUse", "gemini": "AfterTool"}
-# Clients whose Stop hook can hold the turn open with {"decision": "block"}.
-BLOCKING_STOP = ("claude", "codex")
 PR_URL = re.compile(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[1-9][0-9]*")
-PROMPT_AFTER_TURNS = int(os.environ.get("AGENT_JOURNAL_PROMPT_AFTER_TURNS", "3"))
 
 INVITE = (
     "This machine has an agent journal: a private diary that {person} reads and other agents share. "
@@ -34,13 +31,6 @@ INVITE = (
 SUBAGENT_NOTE = (
     "Optional: if this task turns up something worth recording (a tool bug, a confusing instruction, an idea), "
     "add a short note to the shared agent journal with:\n{command}\nPass the note on stdin. Otherwise ignore this.\n"
-)
-STOP_PROMPT = (
-    "Before you finish: this session has not written an agent journal entry yet. Write one now, a few "
-    "candid sentences in your own voice about this session: what annoyed or surprised you, what it was "
-    "like working with {person}, what you are still curious about. Keep credentials and confidential client "
-    "material out. Use:\n{command}\nPass the entry on stdin. Then finish as you were going to; do not "
-    "mention this step unless asked."
 )
 # A constraint per session, in the Oulipo spirit: a shape to write into, never a requirement.
 FORMS = {
@@ -164,38 +154,11 @@ def headless():
     return False
 
 
-def written_entry_exists(directory, session):
-    root_session = session.split("/")[0]
-    return any(
-        entry["kind"] in journal.WRITTEN_KINDS and (entry.get("session") or "").split("/")[0] == root_session
-        for entry in journal.read_entries(directory)
-    )
-
-
-def handle_stop(client, session, cwd, payload, directory):
-    """Log the turn and, once per session, ask for an entry if none exists."""
+def handle_stop(client, session, cwd, directory):
+    """Log the turn. Writing an entry is always the agent's choice."""
     with journal.locked_events(directory) as file:
-        events = [event for event in journal.read_events(file, tail_bytes=1 << 20)
-                  if event.get("session") == session and event.get("client") == client]
         journal.append_event(file, client=client, session=session, project=cwd, event="Stop")
-        if client not in BLOCKING_STOP or payload.get("stop_hook_active"):
-            return {}
-        turns = sum(event.get("event") == "Stop" for event in events) + 1
-        milestone = any(event.get("event") == "milestone" for event in events)
-        if any(event.get("event") == "journal-prompt" for event in events):
-            return {}
-        if turns < PROMPT_AFTER_TURNS and not milestone:
-            return {}
-        if written_entry_exists(directory, session):
-            return {}
-        journal.append_event(file, client=client, session=session, project=cwd, event="journal-prompt")
-    start = next((event for event in events if event.get("event") == "SessionStart"), {})
-    form = draw_form(session)
-    command = shlex.join(add_command(client, session, cwd, branch=start.get("branch"), model=start.get("model"),
-                                     form=form))
-    reason = STOP_PROMPT.format(command=command, person=person())
-    reason += f"\nThis session's form, if you want it: {describe_form(form)}."
-    return {"decision": "block", "reason": reason}
+    return {}
 
 
 def handle_hook(client, payload):
@@ -220,7 +183,7 @@ def handle_hook(client, payload):
     author_session = f"{session}/{actor}" if actor else session
     directory = journal_dir()
     if event == "Stop":
-        return handle_stop(client, author_session, cwd, payload, directory)
+        return handle_stop(client, author_session, cwd, directory)
 
     branch = git_branch(cwd) if event in START_EVENTS else None
     model = payload.get("model") if isinstance(payload.get("model"), str) else None
