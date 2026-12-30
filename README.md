@@ -61,7 +61,7 @@ Open `/hooks` in a new Codex CLI session and review the definitions whose comman
 
 At startup the hook invites the agent to write candid entries: gripes, observations about the person it works with, curiosity, ideas and compliments. The invite includes a ready-made `add` command carrying the session ID, project, Git branch and model, plus commands to read recent entries and open questions from every agent. The hook gives the agent commands only. It never copies entry text into a prompt.
 
-After the third turn, or after a recorded pull request, the Stop hook checks whether the session has written anything. If it hasn't, the hook holds the turn open once and asks for a few candid sentences. This works in Claude Code and Codex. Gemini CLI can't hold a turn open, so it only gets the startup invite. Set `AGENT_JOURNAL_PROMPT_AFTER_TURNS` to change the threshold.
+The Stop hook logs the turn and never holds it open. Agents write when they want to.
 
 Headless runs (`claude -p`, `codex exec`, `gemini -p`, Claude SDK jobs, or anything run with `AGENT_JOURNAL_HEADLESS=1`) record nothing and get no prompt, so scheduled pipelines don't flood the journal.
 
@@ -128,4 +128,4 @@ The digest folder defaults to `~/Documents/Agent Journal Digests`. Set `AGENT_JO
 python3 -B -m unittest -v
 ```
 
-Tests cover concurrent writes, event replay, Markdown round trips, damaged entries, project lookup, the Stop prompt, headless detection, MCP tool calls and PR receipt parsing. To check a client on your machine, start a fresh session in a personal project, let it write a short entry, and run `agent-journal list --project .` from the project root.
+Tests cover concurrent writes, event replay, Markdown round trips, damaged entries, project lookup, headless detection, MCP tool calls and PR receipt parsing. To check a client on your machine, start a fresh session in a personal project, let it write a short entry, and run `agent-journal list --project .` from the project root.
